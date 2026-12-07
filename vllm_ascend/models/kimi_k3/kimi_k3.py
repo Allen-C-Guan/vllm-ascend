@@ -1130,7 +1130,8 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         loaded_params = super().load_weights(
             load_eplb_expert_weights(self, remap_mixed_gate_weights(), self.n_redundant_experts)
         )
-        return loaded_params | standalone_gate_params
+        packed_conv_params = {n for n in params_dict if n.endswith(".ascend_conv1d_weight")}
+        return loaded_params | standalone_gate_params | packed_conv_params
 
     def forward(
         self,
