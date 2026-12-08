@@ -239,6 +239,24 @@ class TestApplyInductorTrackDefaults(TrackTestBase):
         self.assertIn("none", cc.custom_ops)
         self.assertNotIn("all", cc.custom_ops)
 
+    def test_track_on_fills_base_mode_when_only_tagged_ops_present(self):
+        """Blocked-weight checkpoints reach this hook with a tagged entry
+        ("+quant_fp8") already appended by vllm core and no base mode yet. The
+        track default must be filled then too, otherwise the core derives
+        "none" and every custom op (including the oot rms_norm) stays off."""
+        with patch("vllm_ascend.platform.NPUPlatform.check_and_update_config"):
+            vllm_config = VllmConfig(
+                compilation_config=CompilationConfig(
+                    backend="inductor", custom_ops=["+quant_fp8"]
+                ),
+            )
+        if vllm_config.device_config.device_type != "npu":
+            self.skipTest("current_platform did not resolve to npu")
+        cc = vllm_config.compilation_config
+        self.assertIn("all", cc.custom_ops)
+        self.assertNotIn("none", cc.custom_ops)
+        self.assertIn("+quant_fp8", cc.custom_ops)
+
     def test_track_on_with_enforce_eager_is_inert_upstream_semantics(self):
         """User ruling 2026-09-19 (born-upstream lens): enforce_eager with
         the front door is inert exactly like CUDA — vLLM core forces mode

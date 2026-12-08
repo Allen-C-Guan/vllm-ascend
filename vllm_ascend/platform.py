@@ -546,16 +546,24 @@ class NPUPlatform(Platform):
         # keeping the upstream-derived value restores the CUDA-same default
         # surface (red line 2: via the upstream front door, not a side pin).
         # Stage5 F1/U5 ruling: explicit user -cc.custom_ops is fully respected
-        # (upstream mechanism unchanged); ONLY when the user left it unset do
-        # we fill the track's own default ['all'] here — before the core base
-        # mode derivation — so an unset config lands on the measured optimum
-        # (M2 matrix: none regresses 8B/W8A8 by 4-12%). The single divergence
-        # from CUDA is the unset-default value; everything else is upstream.
-        if not compilation_config.custom_ops:
-            compilation_config.custom_ops = ["all"]
+        # (upstream mechanism unchanged); ONLY when the user left the base mode
+        # unset do we fill the track's own default 'all' here — before the core
+        # base mode derivation — so an unset config lands on the measured
+        # optimum (M2 matrix: none regresses 8B/W8A8 by 4-12%). The single
+        # divergence from CUDA is the unset-default value; everything else is
+        # upstream.
+        #
+        # "Unset" means no base mode ("all"/"none"), not an empty list: vllm
+        # core appends "+quant_fp8" for blocked-weight checkpoints (config/vllm.py,
+        # before this hook), and a bare "is the list empty" test let that tag
+        # suppress the track default — blocked-FP8 models silently fell through
+        # to the core's inductor default "none" (DeepSeek-V4.1: custom ops off,
+        # so RMSNorm lost its npu_rms_norm path and decomposed into primitives).
+        if not any(op in ("all", "none") for op in compilation_config.custom_ops):
+            compilation_config.custom_ops.append("all")
             logger.info(
-                "Inductor compile-backend track: custom_ops unset — filling "
-                "the track default ['all'] (user-explicit -cc.custom_ops is "
+                "Inductor compile-backend track: custom_ops has no base mode — "
+                "filling the track default 'all' (user-explicit base mode is "
                 "respected verbatim; M2 matrix measured none regressing "
                 "8B/W8A8 decode 4-12%%)."
             )
