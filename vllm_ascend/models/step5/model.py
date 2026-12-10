@@ -113,28 +113,11 @@ else:
 
 
 @torch_compile()
-def _step5_add_rmsnorm_cast(
+def _step5_add_residual(
     x: torch.Tensor,
     residual: torch.Tensor,
-    weight: torch.Tensor,
-    eps: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    res = x.float() + residual.float()
-    var = res.pow(2).mean(dim=-1, keepdim=True)
-    normed = res * torch.rsqrt(var + eps) * (weight + 1.0)
-    return normed.to(torch.bfloat16), res
-
-
-@torch_compile()
-def _step5_rmsnorm_cast(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    eps: float,
 ) -> torch.Tensor:
-    compute = x.float()
-    var = compute.pow(2).mean(dim=-1, keepdim=True)
-    normed = compute * torch.rsqrt(var + eps) * (weight + 1.0)
-    return normed.to(torch.bfloat16)
+    return x.float() + residual.float()
 
 
 def _kv_cache_torch_dtype(cache_config, vllm_config) -> torch.dtype:
@@ -1035,12 +1018,10 @@ class AscendStep5DecoderLayer(Step5DecoderLayer):
             zero_centered=config.zero_centered,
             dtype=norm_dtype,
         )
-        # Decided here, where the engine config is visible: add+RMSNorm+cast is compiled only for
-        # engines that request a compile backend.
-        self._compile_norm_cast = torch_compile_requested() and self.fp32_residual_connection
-
-    def _use_fused_norm_cast(self, norm) -> bool:
-        return self._compile_norm_cast and getattr(norm, "zero_centered", False) and norm.weight.dtype == torch.float32
+        # Decided here, where the engine config is visible: residual cast+add is compiled only for
+        # engines that request a compile backend; RMSNorm stays on the native npu_gemma_rms_norm op
+        # so the reduction matches eager bit for bit.
+        self._compile_add_residual = torch_compile_requested() and self.fp32_residual_connection
 
     def _forward_ffn(
         self,
@@ -1051,7 +1032,7 @@ class AscendStep5DecoderLayer(Step5DecoderLayer):
             ffn_output = self.moe(hidden_states, input_is_sequence_parallel=self.use_sequence_parallel)
             if self.moe.experts.moe_config.is_sequence_parallel:
                 return ffn_output
-            if self._compile_norm_cast:
+            if self._compile_add_residual:
                 return ffn_output
             return self._cast_for_residual(ffn_output)
         return self.mlp(hidden_states)
@@ -1063,27 +1044,15 @@ class AscendStep5DecoderLayer(Step5DecoderLayer):
         residual: torch.Tensor | None = None,
         padding: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self._use_fused_norm_cast(self.input_layernorm):
-            if residual is not None:
-                hidden_states, residual = _step5_add_rmsnorm_cast(
-                    hidden_states,
-                    residual,
-                    self.input_layernorm.weight,
-                    self.input_layernorm.variance_epsilon,
-                )
-            else:
-                residual = hidden_states
-                hidden_states = _step5_rmsnorm_cast(
-                    hidden_states,
-                    self.input_layernorm.weight,
-                    self.input_layernorm.variance_epsilon,
-                )
-        else:
-            if residual is not None:
-                hidden_states = self._add_for_residual(hidden_states, residual)
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
-            hidden_states = self._cast_for_param_op(hidden_states)
+        if residual is not None:
+            hidden_states = (
+                _step5_add_residual(hidden_states, residual)
+                if self._compile_add_residual
+                else self._add_for_residual(hidden_states, residual)
+            )
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states = self._cast_for_param_op(hidden_states)
 
         if self.use_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[: positions.shape[0]]
@@ -1094,18 +1063,14 @@ class AscendStep5DecoderLayer(Step5DecoderLayer):
         if self.use_sequence_parallel:
             hidden_states = sp_reduce_scatter(hidden_states)
 
-        if self._use_fused_norm_cast(self.post_attention_layernorm):
-            hidden_states, residual = _step5_add_rmsnorm_cast(
-                hidden_states,
-                residual,
-                self.post_attention_layernorm.weight,
-                self.post_attention_layernorm.variance_epsilon,
-            )
-        else:
-            hidden_states = self._add_for_residual(hidden_states, residual)
-            residual = hidden_states
-            hidden_states = self.post_attention_layernorm(hidden_states)
-            hidden_states = self._cast_for_param_op(hidden_states)
+        hidden_states = (
+            _step5_add_residual(hidden_states, residual)
+            if self._compile_add_residual
+            else self._add_for_residual(hidden_states, residual)
+        )
+        residual = hidden_states
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self._cast_for_param_op(hidden_states)
 
         ffn_output = self._forward_ffn(hidden_states, padding=padding)
         return ffn_output, residual
