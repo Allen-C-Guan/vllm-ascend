@@ -117,7 +117,11 @@ class TestUnknownKeys(NormalizationTestBase):
     def test_known_torch_keys_pass_through(self):
         from vllm_ascend.platform import _normalize_inductor_config
 
-        config = {"cpp.dynamic_threads": True, "enable_auto_functionalized_v2": False}
+        config = {
+            "cpp.dynamic_threads": True,
+            "enable_auto_functionalized_v2": False,
+            "emulate_precision_casts": True,
+        }
         result = _normalize_inductor_config(config)
         self.assertEqual(result, config)
 
