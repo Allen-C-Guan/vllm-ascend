@@ -600,7 +600,8 @@ class NPUPlatform(Platform):
         if envs_vllm.VLLM_USE_BREAKABLE_CUDAGRAPH:
             logger.warning_once(
                 "VLLM_USE_BREAKABLE_CUDAGRAPH wins over compilation_config.backend='inductor': "
-                "compilation mode forced to NONE and the inductor track is inert. "
+                "compilation mode forced to NONE and the inductor track is inert; only leaf "
+                "functions decorated with torch_compile are compiled. "
                 "Set VLLM_USE_BREAKABLE_CUDAGRAPH=0 to use the track.",
                 scope="process",
             )

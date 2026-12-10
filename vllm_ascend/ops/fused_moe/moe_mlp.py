@@ -20,6 +20,7 @@ import torch_npu
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.compilation.torch_compile import torch_compile
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.activation import AscendSwigluOAIAndMul, AscendSwigluStepAndMul
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -119,6 +120,7 @@ def _unified_apply_activation(
     return hidden_states
 
 
+@torch_compile()
 def _apply_situ(
     hidden_states: torch.Tensor,
     *,

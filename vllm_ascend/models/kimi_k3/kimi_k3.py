@@ -23,6 +23,7 @@ from vllm.distributed import (
 )
 from vllm.distributed.parallel_state import model_parallel_is_initialized
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.model_executor.layers.activation import SituAndMul
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     fused_moe_make_expert_params_mapping,
@@ -90,6 +91,7 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
+from vllm_ascend.compilation.torch_compile import torch_compile, torch_compile_requested
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.kda_parallel import KDARowParallelLinear, get_kda_state_shape
 from vllm_ascend.ops.kimi_kda import (
@@ -203,6 +205,19 @@ def _use_attn_res_prefill_cache() -> bool:
     return is_950()
 
 
+def _maybe_compile_kimi_situ(act_fn) -> None:
+    """Compile this Kimi layer's own SituGLU when the engine requests a compile backend.
+
+    Both the dense MLP and the shared expert call their own `act_fn` instance (the MoE runner
+    executes the shared expert as gate_up_proj -> act_fn -> down_proj), and on NPU the instance
+    dispatches to `forward_oot`, which calls `self.forward_native`. Replacing `forward_native` on
+    the instance is therefore enough: no new class, nothing registered globally. Without the
+    request the instance is left as it is.
+    """
+    if isinstance(act_fn, SituAndMul) and torch_compile_requested():
+        act_fn.forward_native = torch_compile()(act_fn.forward_native)
+
+
 class AscendKimiRoutedOutputTransform(KimiRoutedOutputTransform):
     """Fuse latent RMSNorm with A5 MXFP8 or A3 per-token INT8 quantization."""
 
@@ -287,6 +302,7 @@ class AscendKimiMLP(KimiMLP):
             activation_situ_linear_beta=activation_situ_linear_beta,
         )
         self.use_sequence_parallel = use_sequence_parallel
+        _maybe_compile_kimi_situ(self.act_fn)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.use_sequence_parallel:
@@ -421,6 +437,8 @@ class AscendKimiMoE(nn.Module):
             )
         else:
             self.shared_experts = None
+        if self.shared_experts is not None:
+            _maybe_compile_kimi_situ(self.shared_experts.act_fn)
 
         latent_quant_config = quant_config if quant_config is not None and quant_config.get_name() == "ascend" else None
         self.routed_expert_down_proj: ReplicatedLinear | None
